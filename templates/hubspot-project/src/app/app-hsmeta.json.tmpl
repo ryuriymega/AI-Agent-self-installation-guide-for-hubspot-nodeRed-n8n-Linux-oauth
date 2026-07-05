@@ -1,0 +1,32 @@
+{
+  "uid": "{{HUBSPOT_APP_UID}}",
+  "type": "app",
+  "config": {
+    "description": {{json:HUBSPOT_APP_DESCRIPTION}},
+    "name": {{json:HUBSPOT_APP_NAME}},
+    "distribution": "private",
+    "auth": {
+      "type": "oauth",
+      "redirectUrls": [
+        "{{PUBLIC_BASE_URL}}/hubspot/oauth/callback"
+      ],
+      "requiredScopes": {{csvJsonArray:HUBSPOT_SCOPES}},
+      "optionalScopes": [],
+      "conditionallyRequiredScopes": []
+    },
+    "permittedUrls": {
+      "fetch": [
+        "https://api.hubapi.com",
+        "{{PUBLIC_BASE_URL}}"
+      ],
+      "iframe": [],
+      "img": []
+    },
+    "support": {
+      "supportEmail": "{{HUBSPOT_SUPPORT_EMAIL}}",
+      "documentationUrl": "{{PUBLIC_BASE_URL}}/hubspot/health",
+      "supportUrl": "{{PUBLIC_BASE_URL}}/hubspot/health",
+      "supportPhone": "{{HUBSPOT_SUPPORT_PHONE}}"
+    }
+  }
+}

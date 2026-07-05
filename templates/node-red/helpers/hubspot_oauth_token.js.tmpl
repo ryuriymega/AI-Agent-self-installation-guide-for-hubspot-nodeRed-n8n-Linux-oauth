@@ -1,0 +1,284 @@
+#!/usr/bin/env node
+
+const fs = require("fs");
+const path = require("path");
+
+const TOKEN_URL =
+  process.env.HUBSPOT_TOKEN_URL || "https://api.hubapi.com/oauth/2026-03/token";
+const AUTHORIZATION_URL = "https://app.hubspot.com/oauth/authorize";
+const DEFAULT_TOKEN_FILE = "/root/.node-red/hubspot-oauth-token.json";
+const DEFAULT_REDIRECT_URI = "{{PUBLIC_BASE_URL}}/hubspot/oauth/callback";
+const DEFAULT_SCOPES = [
+  "oauth",
+  "crm.objects.contacts.read",
+  "crm.objects.contacts.write",
+];
+
+function argValue(name) {
+  const index = process.argv.indexOf(name);
+  if (index === -1 || index === process.argv.length - 1) {
+    return undefined;
+  }
+  return process.argv[index + 1];
+}
+
+function decodeB64(value) {
+  if (!value) {
+    return undefined;
+  }
+  return Buffer.from(value, "base64").toString("utf8");
+}
+
+function requiredEnv(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing required environment variable ${name}`);
+  }
+  return value;
+}
+
+function redirectUri() {
+  return process.env.HUBSPOT_REDIRECT_URI || DEFAULT_REDIRECT_URI;
+}
+
+function scopes() {
+  return (process.env.HUBSPOT_SCOPES || DEFAULT_SCOPES.join(","))
+    .split(/[,\s]+/)
+    .map((scope) => scope.trim())
+    .filter(Boolean);
+}
+
+function authorizationUrl() {
+  const clientId = process.env.HUBSPOT_CLIENT_ID;
+  if (!clientId) {
+    return null;
+  }
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri(),
+    scope: scopes().join(" "),
+  });
+  return `${AUTHORIZATION_URL}?${params.toString()}`;
+}
+
+function envSummary() {
+  return {
+    clientIdConfigured: Boolean(process.env.HUBSPOT_CLIENT_ID),
+    clientSecretConfigured: Boolean(process.env.HUBSPOT_CLIENT_SECRET),
+    redirectUri: redirectUri(),
+    tokenEndpoint: TOKEN_URL,
+    scopes: scopes(),
+    authorizationUrl: authorizationUrl(),
+  };
+}
+
+function tokenFile() {
+  return process.env.HUBSPOT_TOKEN_FILE || DEFAULT_TOKEN_FILE;
+}
+
+function readTokenFile() {
+  const file = tokenFile();
+  if (!fs.existsSync(file)) {
+    return null;
+  }
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function writeTokenFile(data) {
+  const file = tokenFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tempFile = `${file}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(data, null, 2), {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  fs.renameSync(tempFile, file);
+  fs.chmodSync(file, 0o600);
+}
+
+function summarize(data) {
+  const env = envSummary();
+  if (!data) {
+    return {
+      configured: false,
+      env,
+      tokenFile: tokenFile(),
+      hasStoredToken: false,
+    };
+  }
+  return {
+    configured:
+      env.clientIdConfigured && env.clientSecretConfigured && Boolean(data.refreshToken),
+    env,
+    tokenFile: tokenFile(),
+    hasStoredToken: true,
+    expiresAt: data.expiresAt,
+    expiresInSeconds: Math.max(0, Math.floor((data.expiresAt - Date.now()) / 1000)),
+    hasAccessToken: Boolean(data.accessToken),
+    hasRefreshToken: Boolean(data.refreshToken),
+    scope: data.scope || null,
+  };
+}
+
+async function tokenRequest(params) {
+  const response = await fetch(TOKEN_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams(params),
+  });
+
+  const text = await response.text();
+  let body;
+  try {
+    body = text ? JSON.parse(text) : {};
+  } catch (_error) {
+    body = { raw: text };
+  }
+
+  if (!response.ok) {
+    const message = body.message || body.error_description || response.statusText;
+    throw new Error(`HubSpot token request failed (${response.status}): ${message}`);
+  }
+
+  return body;
+}
+
+function normalizeTokenResponse(response, previous = {}) {
+  const expiresInMs = Number(response.expires_in || response.expiresIn || 1800) * 1000;
+  return {
+    accessToken: response.access_token || response.accessToken || previous.accessToken,
+    refreshToken: response.refresh_token || response.refreshToken || previous.refreshToken,
+    expiresAt: Date.now() + expiresInMs - 60_000,
+    scope: response.scope || previous.scope || null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function exchange() {
+  const code =
+    argValue("--code") || decodeB64(argValue("--code-b64")) || process.env.HUBSPOT_AUTH_CODE;
+  if (!code) {
+    throw new Error("Missing OAuth authorization code");
+  }
+
+  const response = await tokenRequest({
+    grant_type: "authorization_code",
+    client_id: requiredEnv("HUBSPOT_CLIENT_ID"),
+    client_secret: requiredEnv("HUBSPOT_CLIENT_SECRET"),
+    redirect_uri: redirectUri(),
+    code,
+  });
+
+  const normalized = normalizeTokenResponse(response);
+  writeTokenFile(normalized);
+  console.log(JSON.stringify({ ok: true, action: "exchange", ...summarize(normalized) }));
+}
+
+async function refresh() {
+  const previous = readTokenFile();
+  if (!previous || !previous.refreshToken) {
+    throw new Error("No stored refresh token. Complete OAuth authorization first.");
+  }
+
+  const response = await tokenRequest({
+    grant_type: "refresh_token",
+    client_id: requiredEnv("HUBSPOT_CLIENT_ID"),
+    client_secret: requiredEnv("HUBSPOT_CLIENT_SECRET"),
+    refresh_token: previous.refreshToken,
+  });
+
+  const normalized = normalizeTokenResponse(response, previous);
+  writeTokenFile(normalized);
+  return normalized;
+}
+
+async function autoRefresh() {
+  const env = envSummary();
+  const previous = readTokenFile();
+  if (!env.clientIdConfigured || !env.clientSecretConfigured) {
+    return {
+      skipped: true,
+      reason: "missing_client_credentials",
+      ...summarize(previous),
+    };
+  }
+  if (!previous || !previous.refreshToken) {
+    return {
+      skipped: true,
+      reason: "missing_refresh_token",
+      ...summarize(previous),
+    };
+  }
+  if (previous.expiresAt && previous.expiresAt - Date.now() > 20 * 60 * 1000) {
+    return {
+      skipped: true,
+      reason: "access_token_not_due",
+      ...summarize(previous),
+    };
+  }
+  const data = await refresh();
+  return {
+    skipped: false,
+    reason: "refreshed",
+    ...summarize(data),
+  };
+}
+
+async function access() {
+  let data = readTokenFile();
+  if (!data || !data.accessToken || !data.refreshToken) {
+    throw new Error("No stored OAuth token. Complete OAuth authorization first.");
+  }
+  if (Date.now() >= data.expiresAt) {
+    data = await refresh();
+  }
+  console.log(JSON.stringify({ accessToken: data.accessToken, expiresAt: data.expiresAt }));
+}
+
+async function status() {
+  console.log(JSON.stringify({ ok: true, action: "status", ...summarize(readTokenFile()) }));
+}
+
+async function authUrl() {
+  const url = authorizationUrl();
+  if (!url) {
+    throw new Error("Missing HUBSPOT_CLIENT_ID; cannot build authorization URL");
+  }
+  console.log(
+    JSON.stringify({
+      ok: true,
+      action: "auth-url",
+      authorizationUrl: url,
+      redirectUri: redirectUri(),
+      scopes: scopes(),
+    })
+  );
+}
+
+async function main() {
+  const command = process.argv[2] || "status";
+  if (command === "exchange") {
+    await exchange();
+  } else if (command === "refresh") {
+    const data = await refresh();
+    console.log(JSON.stringify({ ok: true, action: "refresh", ...summarize(data) }));
+  } else if (command === "auto-refresh") {
+    const result = await autoRefresh();
+    console.log(JSON.stringify({ ok: true, action: "auto-refresh", ...result }));
+  } else if (command === "access") {
+    await access();
+  } else if (command === "status") {
+    await status();
+  } else if (command === "auth-url") {
+    await authUrl();
+  } else {
+    throw new Error(`Unknown command: ${command}`);
+  }
+}
+
+main().catch((error) => {
+  console.error(JSON.stringify({ ok: false, error: error.message }));
+  process.exit(1);
+});

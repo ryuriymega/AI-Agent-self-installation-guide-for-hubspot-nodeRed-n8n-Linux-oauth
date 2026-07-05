@@ -1,0 +1,17 @@
+.env
+*.env
+!.env.example
+install.env
+install.local.env
+rendered/
+work/
+node_modules/
+package-lock.json
+*.log
+*.tmp
+*.bak
+hubspot-oauth-token.json
+hubspot-webhooks.jsonl
+flows_cred.json
+flows_cred_*.json
+.DS_Store
